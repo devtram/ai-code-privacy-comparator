@@ -118,7 +118,7 @@ To report whitespace and comment differences, opt out:
 ## Most Useful Tip:
 Better align folder structure of project A that matches to folder structure in project B, to make sure you don't need to do folder restructuring again in B. Because outdated folder structure cause files older folder structure and could also cause duplicate files. You can get help of AI agents for that like this: 
 
-
+![[align-folder-structure-prompt.jpg]]
 
 
 ## Most useful commands
