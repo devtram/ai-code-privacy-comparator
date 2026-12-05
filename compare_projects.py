@@ -8,11 +8,16 @@ import json
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_SNAPSHOT = "before-update-1.1.md"
-SNAPSHOT_MARKER = "<!-- compare_projects snapshot v1 -->"
+SNAPSHOT_MARKER = "<!-- compare_projects snapshot v2 (db operation regions ignored) -->"
+DB_OPERATION_REGION_START = re.compile(
+    r"^\s*#region\s+db\s+operation\s+starts?\s*$", re.IGNORECASE
+)
+CS_REGION_START = re.compile(r"^\s*#region\b", re.IGNORECASE)
+CS_REGION_END = re.compile(r"^\s*#endregion\b", re.IGNORECASE)
 SNAPSHOT_ROW = re.compile(
     r"^- `(.+?)` \| ([0-9a-f]+) \| ([0-9a-f]+) \| ([0-9a-f]+) \| (\d+)"
     r"(?: \| ([0-9a-f]+) \| ([0-9a-f]+))?$"
@@ -22,6 +27,11 @@ CS_USING_DIRECTIVE = re.compile(
 )
 CS_NAMESPACE_DIRECTIVE = re.compile(
     r"^namespace\s+[A-Za-z_][\w.]*\s*(?:;|\{)?\s*$"
+)
+CS_TYPE_DECLARATION = re.compile(
+    r"^(?:(?:public|private|protected|internal|file)\s+)*"
+    r"(?:(?:new|static|abstract|sealed|partial|readonly|unsafe|ref)\s+)*"
+    r"(?:class|interface|struct|enum|record)\s+([A-Za-z_][\w]*)"
 )
 
 SKIP_DIRS = {
@@ -50,6 +60,7 @@ class SourceFile:
     line_count: int = 0
     from_snapshot: bool = False
     mtime: float = 0.0
+    declared_types: set[str] = field(default_factory=set)
 
 
 def strip_comments(lines: list[str]) -> list[str]:
@@ -94,6 +105,23 @@ def strip_comments(lines: list[str]) -> list[str]:
     return result_lines
 
 
+def drop_db_operation_regions(numbered: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    kept = []
+    depth = 0
+    for number, line in numbered:
+        if depth:
+            if CS_REGION_START.match(line):
+                depth += 1
+            elif CS_REGION_END.match(line):
+                depth -= 1
+            continue
+        if DB_OPERATION_REGION_START.match(line):
+            depth = 1
+            continue
+        kept.append((number, line))
+    return kept
+
+
 def is_cs_header_line(line: str) -> bool:
     value = line.strip()
     return bool(CS_USING_DIRECTIVE.match(value) or CS_NAMESPACE_DIRECTIVE.match(value))
@@ -111,6 +139,15 @@ def drop_cs_header_numbered(numbered: list[tuple[int, str]]) -> list[tuple[int, 
     while kept and not kept[0][1].strip():
         kept.pop(0)
     return kept
+
+
+def declared_types(lines: list[str]) -> set[str]:
+    found = set()
+    for line in lines:
+        match = CS_TYPE_DECLARATION.match(line.strip())
+        if match:
+            found.add(match.group(1))
+    return found
 
 
 def line_digest(lines: list[str]) -> str:
@@ -145,11 +182,14 @@ def read_source(path: Path, root: Path, args: argparse.Namespace) -> SourceFile 
     if "\x00" in text:
         return None
     lines = text.splitlines()
-    numbered = [(number, line.rstrip("\r")) for number, line in enumerate(lines, 1)]
+    numbered = drop_db_operation_regions(
+        [(number, line.rstrip("\r")) for number, line in enumerate(lines, 1)]
+    )
     default_lines = [line.strip() for line in strip_comments([line for _, line in numbered])]
     noblank_lines = [line for line in default_lines if line]
+    region_ignored_lines = [line for _, line in numbered]
     is_cs = path.suffix.lower() == ".cs"
-    ignore_cs_header = getattr(args, "ignore_cs_header", True) and is_cs
+    ignore_cs_header = is_cs
     header_default_lines = drop_cs_header_lines(default_lines) if is_cs else default_lines
     header_noblank_lines = [line for line in header_default_lines if line]
     if ignore_cs_header:
@@ -173,13 +213,14 @@ def read_source(path: Path, root: Path, args: argparse.Namespace) -> SourceFile 
         lines=lines,
         norm=[line for _, line in numbered],
         numbers=[number for number, _ in numbered],
-        digest=hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
+        digest=hashlib.sha256("\n".join(region_ignored_lines).encode("utf-8")).hexdigest()[:12],
         norm_digest=line_digest(default_lines),
         norm_noblank_digest=line_digest(noblank_lines),
         norm_header_digest=line_digest(header_default_lines) if is_cs else "",
         norm_header_noblank_digest=line_digest(header_noblank_lines) if is_cs else "",
         line_count=len(lines),
         mtime=mtime,
+        declared_types=declared_types(lines) if is_cs else set(),
     )
 
 
@@ -325,6 +366,98 @@ def line_count(source: SourceFile) -> int:
     return source.line_count or len(source.lines)
 
 
+def render_tree(paths: list[str]) -> list[str]:
+    root: dict = {}
+    for rel in sorted(paths):
+        parts = [p for p in rel.split("/") if p]
+        node = root
+        for part in parts:
+            node = node.setdefault(part, {})
+    lines: list[str] = []
+
+    def walk(node: dict, prefix: str) -> None:
+        items = sorted(node.items(), key=lambda kv: (0 if kv[1] else 1, kv[0].lower()))
+        for idx, (name, child) in enumerate(items):
+            last = idx == len(items) - 1
+            lines.append(f"{prefix}{'`-- ' if last else '|-- '}{name}")
+            if child:
+                walk(child, prefix + ("    " if last else "|   "))
+
+    walk(root, "")
+    return lines
+
+
+def print_tree_section(title: str, paths: list[str]) -> None:
+    if not paths:
+        return
+    print()
+    print(f"{title} ({len(paths)}):")
+    for line in render_tree(paths):
+        print(f"  {line}")
+
+
+def _mtime_pair(pair: dict):
+    mt = pair.get("mtimes") or [None, None]
+    a_m = mt[0] if len(mt) > 0 else None
+    b_m = mt[1] if len(mt) > 1 else None
+    return a_m, b_m
+
+
+def _b_newer_than_a(pair: dict) -> bool:
+    a_m, b_m = _mtime_pair(pair)
+    return bool(a_m and b_m and b_m > a_m)
+
+
+def _b_older_than_a(pair: dict) -> bool:
+    a_m, b_m = _mtime_pair(pair)
+    return bool(a_m and b_m and a_m > b_m)
+
+
+def structure_moves(report: dict) -> list[dict]:
+    """Move/rename recommendations for B when B-side copy is newer/updated."""
+    moves = []
+    for pair in report.get("pairs", []):
+        if pair.get("match") == "name" and pair.get("a") != pair.get("b"):
+            if _b_newer_than_a(pair) or pair.get("likely_updated_in_b"):
+                moves.append({"from": pair["b"], "to": pair["a"], "name": pair.get("name", ""), "reason": "same-name-different-path", "similarity": pair.get("similarity", 0.0), "b_newer": True})
+    for pair in report.get("renames", []):
+        if pair.get("a") != pair.get("b"):
+            if _b_newer_than_a(pair) or pair.get("likely_updated_in_b"):
+                moves.append({"from": pair["b"], "to": pair["a"], "name": pair.get("name", ""), "reason": pair.get("match", "rename"), "similarity": pair.get("similarity", 0.0), "b_newer": True})
+    # dedupe
+    seen = set()
+    out = []
+    for m in moves:
+        key = (m["from"], m["to"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(m)
+    return out
+
+
+def outdated_structure_in_b(report: dict) -> list[dict]:
+    """B has same/renamed file in wrong location but A is newer -> B copy is outdated."""
+    out = []
+    for pair in report.get("pairs", []):
+        if pair.get("match") == "name" and pair.get("a") != pair.get("b"):
+            if _b_older_than_a(pair) and not pair.get("likely_updated_in_b"):
+                out.append({"delete": pair["b"], "newer_in_a": pair["a"], "name": pair.get("name", ""), "reason": "same-name-different-path", "similarity": pair.get("similarity", 0.0), "b_newer": False})
+    for pair in report.get("renames", []):
+        if pair.get("a") != pair.get("b"):
+            if _b_older_than_a(pair) and not pair.get("likely_updated_in_b"):
+                out.append({"delete": pair["b"], "newer_in_a": pair["a"], "name": pair.get("name", ""), "reason": pair.get("match", "rename"), "similarity": pair.get("similarity", 0.0), "b_newer": False})
+    seen = set()
+    dedup = []
+    for m in out:
+        key = (m["delete"], m["newer_in_a"])
+        if key in seen:
+            continue
+        seen.add(key)
+        dedup.append(m)
+    return dedup
+
+
 def likely_updated_in_b(a: SourceFile, b: SourceFile, similarity: float, changes: dict, args: argparse.Namespace) -> bool:
     if not args.detect_updates or b.from_snapshot:
         return False
@@ -461,6 +594,14 @@ def match_pairs(a_files: list[SourceFile], b_files: list[SourceFile], args: argp
     return pairs, only_a, only_b
 
 
+def rename_types_compatible(a: SourceFile, b: SourceFile) -> bool:
+    if not (a.rel.lower().endswith(".cs") and b.rel.lower().endswith(".cs")):
+        return True
+    if not a.declared_types or not b.declared_types:
+        return False
+    return bool(a.declared_types & b.declared_types)
+
+
 def find_renames_by_hash(only_a: list[SourceFile], only_b: list[SourceFile], args: argparse.Namespace) -> tuple[list[dict], list[SourceFile], list[SourceFile]]:
     key = pair_digest_field(only_a[0], only_b[0], args) if only_a and only_b else digest_field(args)
     buckets = defaultdict(list)
@@ -501,7 +642,7 @@ def find_renames(only_a: list[SourceFile], only_b: list[SourceFile], args: argpa
     for a in only_a:
         best = None
         for b in buckets.get(a.rel.rsplit(".", 1)[-1].lower(), []):
-            if b.rel in used_b:
+            if b.rel in used_b or not rename_types_compatible(a, b):
                 continue
             small = min(len(a.norm), len(b.norm))
             large = max(len(a.norm), len(b.norm))
@@ -538,14 +679,15 @@ def build_report(a_root: Path, b_root: Path, args: argparse.Namespace) -> dict:
     only_a = sorted(only_a, key=lambda source: source.rel)
     only_b = sorted(only_b, key=lambda source: source.rel)
     ignored_b = 0
-    if args.one_way and not args.from_snapshot:
+    # Default: A is source-of-truth; ignore B-only files/folders unless explicitly requested.
+    if not getattr(args, "include_b_only", False):
         ignored_b = len(only_b)
         only_b = []
     identical = sum(1 for pair in pairs if pair["similarity"] == 1.0 and not any(
         pair["changes"][tag] for tag in ("replace", "delete", "insert")
     ))
     likely_updated = sum(1 for pair in pairs + renames if pair.get("likely_updated_in_b"))
-    return {
+    report = {
         "a": str(a_root),
         "b": str(b_root),
         "a_snapshot": str(a_root) if args.from_snapshot else None,
@@ -570,6 +712,11 @@ def build_report(a_root: Path, b_root: Path, args: argparse.Namespace) -> dict:
         "only_b": [source.rel for source in only_b],
         "renames": renames,
     }
+    report["structure_moves"] = structure_moves(report)
+    report["outdated_structure_in_b"] = outdated_structure_in_b(report)
+    report["summary"]["structure_moves"] = len(report["structure_moves"])
+    report["summary"]["outdated_structure_in_b"] = len(report["outdated_structure_in_b"])
+    return report
 
 
 def print_line_change_list(pairs: list[dict], heading: str, updated_in_b: bool = False) -> None:
@@ -587,7 +734,7 @@ def print_line_change_list(pairs: list[dict], heading: str, updated_in_b: bool =
         print(f"  {pair['a']}")
 
 
-def print_report(report: dict) -> None:
+def print_report(report: dict, args: argparse.Namespace) -> None:
     summary = report["summary"]
     snapshot_mode = bool(report.get("a_snapshot"))
     a_label = f"{report['a']} (snapshot)" if snapshot_mode else report["a"]
@@ -600,37 +747,38 @@ def print_report(report: dict) -> None:
         state = report["snapshot_status"]
         detail = "written" if state == "written" else "kept (already exists; pass --snapshot PATH to overwrite)"
         print(f"Pre-update snapshot: {report['snapshot_file']} - {detail}")
-    print()
-    print(f"Matched by name: {summary['matched']} (identical {summary['identical']}, differing {summary['differing']})")
-    for pair in report["pairs"]:
-        status = "SAME" if pair["similarity"] == 1.0 and not any(
-            pair["changes"][tag] for tag in ("replace", "delete", "insert")
-        ) else "DIFF"
-        print(f"  {status} {pair['name']}  {pair['a']}")
-        print(f"       {pair['match']}  lines {pair['lines'][0]}/{pair['lines'][1]}  similarity {pair['similarity']:.4f}")
-        if status == "DIFF":
-            print(f"       changed A lines: {pair['changed_lines']['a'] or '-'}")
-            print(f"       changed B lines: {pair['changed_lines']['b'] or '-'}")
-        if pair.get("digest_only"):
-            print(f"       digest-only ({pair['digest_key']}); no line numbers from snapshot")
-        if "line_map" in pair:
-            mapping = pair["line_map"]
-            rendered = []
-            for entry in mapping["entries"]:
-                a_line = f"A{entry['a']}" if entry["a"] is not None else "A-"
-                b_line = f"B{entry['b']}" if entry["b"] is not None else "B-"
-                rendered.append(f"{a_line}->{b_line} {entry['status']}")
-            suffix = " ..." if mapping["truncated"] else ""
-            print(f"       line map ({mapping['total']}): {', '.join(rendered)}{suffix}")
-        if "text" in pair:
-            for snippet in pair["text"]:
-                print(f"       [{snippet['tag']}]")
-                for line in snippet["a"]:
-                    print(f"         A {line}")
-                for line in snippet["b"]:
-                    print(f"         B {line}")
-        if "diff" in pair:
-            print(pair["diff"])
+    if args.show_pairs:
+        print()
+        print(f"Matched by name: {summary['matched']} (identical {summary['identical']}, differing {summary['differing']})")
+        for pair in report["pairs"]:
+            status = "SAME" if pair["similarity"] == 1.0 and not any(
+                pair["changes"][tag] for tag in ("replace", "delete", "insert")
+            ) else "DIFF"
+            print(f"  {status} {pair['name']}  {pair['a']}")
+            print(f"       {pair['match']}  lines {pair['lines'][0]}/{pair['lines'][1]}  similarity {pair['similarity']:.4f}")
+            if status == "DIFF":
+                print(f"       changed A lines: {pair['changed_lines']['a'] or '-'}")
+                print(f"       changed B lines: {pair['changed_lines']['b'] or '-'}")
+            if pair.get("digest_only"):
+                print(f"       digest-only ({pair['digest_key']}); no line numbers from snapshot")
+            if "line_map" in pair:
+                mapping = pair["line_map"]
+                rendered = []
+                for entry in mapping["entries"]:
+                    a_line = f"A{entry['a']}" if entry["a"] is not None else "A-"
+                    b_line = f"B{entry['b']}" if entry["b"] is not None else "B-"
+                    rendered.append(f"{a_line}->{b_line} {entry['status']}")
+                suffix = " ..." if mapping["truncated"] else ""
+                print(f"       line map ({mapping['total']}): {', '.join(rendered)}{suffix}")
+            if "text" in pair:
+                for snippet in pair["text"]:
+                    print(f"       [{snippet['tag']}]")
+                    for line in snippet["a"]:
+                        print(f"         A {line}")
+                    for line in snippet["b"]:
+                        print(f"         B {line}")
+            if "diff" in pair:
+                print(pair["diff"])
     print_line_change_list(report["pairs"] + report["renames"], "Newer in A / Older in B")
     print_line_change_list(
         report["pairs"] + report["renames"],
@@ -650,63 +798,92 @@ def print_report(report: dict) -> None:
         print(f"Only in B / not in A - DELETE FROM B ({summary['only_b']}):")
         for rel in report["only_b"]:
             print(f"  {rel}")
-    elif report.get("one_way"):
+    elif report.get("one_way") or summary.get("ignored_b"):
         print(f"Ignored in B / not in A ({summary['ignored_b']}):")
     else:
         print(f"Only in B ({summary['only_b']}):")
         for rel in report["only_b"]:
             print(f"  {rel}")
+    moves = report.get("structure_moves", [])
+    if moves:
+        print()
+        print(f"File exists but folder structure updated in B - MOVE/RENAME IN B (B newer) ({len(moves)}):")
+        for m in moves:
+            print(f"  {m['from']}  ->  {m['to']}")
+    outdated = report.get("outdated_structure_in_b", [])
+    if outdated:
+        print()
+        print(f"File exists but folder structure outdated in B - DELETE FROM B (A newer) ({len(outdated)}):")
+        for m in outdated:
+            print(f"  {m['delete']}  (newer in A: {m['newer_in_a']})")
+    if args.tree:
+        print_tree_section("Only in A (tree)", report.get("only_a", []))
+        print_tree_section("Only in B (tree)", report.get("only_b", []))
+        if moves:
+            print()
+            print(f"Structure updates in B (tree, target paths) ({len(moves)}):")
+            for line in render_tree([m["to"] for m in moves]):
+                print(f"  {line}")
+        if outdated:
+            print()
+            print(f"Outdated structure in B (tree, delete candidates) ({len(outdated)}):")
+            for line in render_tree([m["delete"] for m in outdated]):
+                print(f"  {line}")
     if report["renames"]:
         print()
         heading = "Content matches with different names - RENAME IN B" if snapshot_mode else "Content matches with different names"
         print(f"{heading} ({summary['renames']}):")
         for pair in report["renames"]:
-            print(f"  {pair['a']}  similarity {pair['similarity']:.4f}")
-            print(f"       changed A lines: {pair['changed_lines']['a'] or '-'}")
-            print(f"       changed B lines: {pair['changed_lines']['b'] or '-'}")
-            if pair.get("digest_only"):
-                print(f"       digest-only ({pair['digest_key']}); rename by identical content")
-            if "line_map" in pair:
-                mapping = pair["line_map"]
-                rendered = []
-                for entry in mapping["entries"]:
-                    a_line = f"A{entry['a']}" if entry["a"] is not None else "A-"
-                    b_line = f"B{entry['b']}" if entry["b"] is not None else "B-"
-                    rendered.append(f"{a_line}->{b_line} {entry['status']}")
-                suffix = " ..." if mapping["truncated"] else ""
-                print(f"       line map ({mapping['total']}): {', '.join(rendered)}{suffix}")
-            if "text" in pair:
-                for snippet in pair["text"]:
-                    for line in snippet["a"]:
-                        print(f"         A {line}")
-                    for line in snippet["b"]:
-                        print(f"         B {line}")
-            if "diff" in pair:
-                print(pair["diff"])
+            print(f"  {pair['a']} -> {pair['b']}  similarity {pair['similarity']:.4f}")
+            if args.show_pairs:
+                print(f"       changed A lines: {pair['changed_lines']['a'] or '-'}")
+                print(f"       changed B lines: {pair['changed_lines']['b'] or '-'}")
+                if pair.get("digest_only"):
+                    print(f"       digest-only ({pair['digest_key']}); rename by identical content")
+                if "line_map" in pair:
+                    mapping = pair["line_map"]
+                    rendered = []
+                    for entry in mapping["entries"]:
+                        a_line = f"A{entry['a']}" if entry["a"] is not None else "A-"
+                        b_line = f"B{entry['b']}" if entry["b"] is not None else "B-"
+                        rendered.append(f"{a_line}->{b_line} {entry['status']}")
+                    suffix = " ..." if mapping["truncated"] else ""
+                    print(f"       line map ({mapping['total']}): {', '.join(rendered)}{suffix}")
+                if "text" in pair:
+                    for snippet in pair["text"]:
+                        for line in snippet["a"]:
+                            print(f"         A {line}")
+                        for line in snippet["b"]:
+                            print(f"         B {line}")
+                if "diff" in pair:
+                    print(pair["diff"])
     print()
     print("Summary:", json.dumps(summary, sort_keys=True))
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Compare two project trees by file name across folders; report line-level differences without printing source by default. A may also be a snapshot written by --snapshot."
+        description="Compare two project trees by file name across folders; report line-level differences without printing source by default. A may also be a snapshot written by --snapshot. '#region db operation starts' blocks are always ignored."
     )
     parser.add_argument("a", type=Path, help="source project root (A), or a snapshot .md file")
     parser.add_argument("b", type=Path, help="target project root (B)")
     parser.add_argument("--snapshot", nargs="?", const=Path(DEFAULT_SNAPSHOT), type=Path, default=None, metavar="PATH", help=f"overwrite the pre-update snapshot of A (default ./{DEFAULT_SNAPSHOT}); one is generated automatically on the first run and kept on later runs")
-    parser.add_argument("--one-way", action="store_true", help="compare A -> B only and ignore files that exist only in B")
+    parser.add_argument("--one-way", action="store_true", help="compare A -> B only and ignore files that exist only in B (default behavior unless --include-b-only)")
+    parser.add_argument("--include-b-only", action="store_true", help="report files/folders that exist only in B (default: ignored)")
     parser.add_argument("--json", action="store_true", help="emit structured JSON instead of text")
+    parser.add_argument("--show-pairs", action="store_true", help="print per-file SAME/DIFF details and changed line ranges (default: summary only)")
     parser.add_argument("--show-text", action="store_true", help="include changed source lines (opt-in, may disclose code)")
     parser.add_argument("--diff", action="store_true", help="include unified diffs (opt-in, may disclose code)")
     parser.add_argument("--context", type=int, default=2, help="unified diff context lines")
     parser.add_argument("--no-ignore-whitespace", action="store_false", dest="ignore_whitespace", help="disable default whitespace trimming")
     parser.add_argument("--ignore-blank", action="store_true", help="drop blank lines before comparing")
     parser.add_argument("--no-ignore-comments", action="store_false", dest="ignore_comments", help="disable default comment removal")
-    parser.add_argument("--no-ignore-cs-header", action="store_false", dest="ignore_cs_header", help="disable default C# using/namespace directive removal")
+    parser.add_argument("--no-ignore-cs-header", action="store_false", dest="ignore_cs_header", help="accepted for compatibility; C# using/namespace directives are always excluded from comparison")
     parser.set_defaults(
         ignore_whitespace=True,
         ignore_comments=True,
         ignore_cs_header=True,
+        show_pairs=False,
         from_snapshot=False,
         snapshot_path=None,
         snapshot_explicit=False,
@@ -726,15 +903,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--update-similarity", type=float, default=0.9, help="minimum similarity for a B file to count as an update (default 0.9)")
     parser.add_argument("--update-max-changed-lines", type=int, default=10, help="maximum changed lines for a B file to count as an update (default 10)")
     parser.add_argument("--line-map", action="store_true", help="show per-line A->B match mapping (line numbers only)")
+    parser.add_argument("--tree", action="store_true", help="render only-in-A/only-in-B (and structure moves) as a tree")
     parser.add_argument("--max-ranges", type=int, default=40, help="max changed line numbers per side before truncation")
     parser.add_argument("--max-text-lines", type=int, default=200, help="max changed snippet groups per file")
     parser.add_argument("--fail-on-diff", action="store_true", help="exit 1 when any difference is found")
     args = parser.parse_args()
     if args.find_renames is None:
         args.find_renames = args.one_way
+    if args.show_text or args.diff or args.line_map:
+        args.show_pairs = True
     if args.ext:
         args.ext = {ext if ext.startswith(".") else f".{ext}" for ext in args.ext}
         args.ext = {ext.lower() for ext in args.ext}
+    if args.one_way:
+        args.include_b_only = False
     return args
 
 
@@ -775,7 +957,7 @@ def main() -> int:
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print_report(report)
+        print_report(report, args)
     if args.fail_on_diff:
         summary = report["summary"]
         if summary["differing"] or summary["only_a"] or summary["only_b"] or summary["renames"]:
