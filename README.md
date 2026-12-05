@@ -115,6 +115,12 @@ To report whitespace and comment differences, opt out:
 ./.python/python/bin/python3 compare_projects.py AGENTIC_AI_BUILD ORIGINAL_BUILD --one-way --find-renames --no-ignore-whitespace --no-ignore-comments
 ```
 
+## Most Useful Tip:
+Better align folder structure of project A that matches to folder structure in project B, to make sure you don't need to do folder restructuring again in B. Because outdated folder structure cause files older folder structure and could also cause duplicate files. You can get help of AI agents for that like this: 
+
+
+
+
 ## Most useful commands
 
 | Goal | Command |
